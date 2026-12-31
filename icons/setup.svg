@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="256" height="256">
+  <defs>
+    <linearGradient id="tray" x1=".28" y1="0" x2=".65" y2="1">
+      <stop stop-color="#ffdc66"/><stop offset=".47" stop-color="#ffba2f"/><stop offset="1" stop-color="#f38718"/>
+    </linearGradient>
+  </defs>
+  <path stroke="#9a5412" stroke-width=".7" fill="#b25d12" d="M2 34L7.3 25Q8 24 9.5 24H38.5Q40 24 40.7 25L46 34V39H2Z"/>
+  <use href="sentinel.svg#shield" transform="translate(2.4 -.3) scale(.9)"/>
+  <path fill="url(#tray)" stroke="#ad5c0c" stroke-width=".75" d="M2 32Q2 30 4 30H44Q46 30 46 32V42Q46 46 42 46H6Q2 46 2 42Z"/>
+  <path fill="#fff6b3" d="M2.4 34V32Q2.4 30.4 4 30.4H44Q45.6 30.4 45.6 32V34Q45.6 32 44 32H4Q2.4 32 2.4 34Z"/>
+  <path d="M24 33V42M18.5 37.2L24 42.7L29.5 37.2" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="#092644" stroke-width="3.5"/>
+</svg>
