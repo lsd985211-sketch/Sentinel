@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import shutil
@@ -145,6 +146,24 @@ def start_webcam(timeout: int = 8, width: int = 0, height: int = 0) -> dict:
             "started_at": t0, "timeout": max(2, int(timeout)), "windowed": True}
 
 
+def _camera_failure(path):
+    # SentinelCam 1.0.2.0 writes Media Foundation errors containing literal
+    # CR/LF. Read *only* an explicit failure leniently; never infer success.
+    try:
+        result = json.loads(path.read_text(encoding="utf-8-sig"), strict=False)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(result, dict) or result.get("ok") is not False:
+        return None
+    message = str(result.get("error", "")).lower()
+    if "媒体源无法从停止状态变为暂停状态" in message or (
+            "media source" in message and "stopped" in message and "paused" in message):
+        return "camera_stream_failed"
+    if message == "timeout":
+        return "timeout"
+    return "capture_failed"
+
+
 def collect_webcam(session: str, ctx: dict, max_width: int = 1600,
                    quality: int = 75) -> dict:
     """轮询打包抓拍器的输出，复制到证据目录；失败静默返回 ok=False。"""
@@ -175,9 +194,9 @@ def collect_webcam(session: str, ctx: dict, max_width: int = 1600,
                 try:
                     modified = p.stat().st_mtime
                     if modified >= t0 and in_window(p.name[:-9], modified):
-                        result = sc.read_json(p, default={}) or {}
-                        if isinstance(result,dict) and result.get("ok") is False:
-                            return {"ok": False, "reason": "capture_failed"}
+                        reason = _camera_failure(p)
+                        if reason:
+                            return {"ok": False, "reason": reason}
                 except OSError:
                     pass
                 continue

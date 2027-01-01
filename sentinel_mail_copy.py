@@ -61,6 +61,7 @@ def picture_error(reason):
     return {"timeout": "抓拍超时", "package_not_installed": "未安装相机组件",
             "package_state_missing": "相机组件未就绪", "launch_failed": "相机启动失败",
             "request_write_failed": "无法提交抓拍请求", "copy_failed": "照片保存失败",
+            "camera_stream_failed": "相机画面启动失败",
             "not_started": "相机未启动", "dry_run": "演练未采集", "camera_busy": "相机正忙",
             "blackout_stop_timeout": "黑屏遮罩未及时退出"}.get(str(reason).split(":")[0], "采集失败")
 

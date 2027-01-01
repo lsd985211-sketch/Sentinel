@@ -48,7 +48,9 @@ def enqueue(session, subject, text, ticket=None, routes=None, *, parent=None, va
                 parent=parent if auth.message_id(parent) else None, valid_until=valid_until,
                 request={k:request.get(k) for k in ("ref","nonce","token")} if request else None)
     sc.write_json_atomic(path, item)
-    threading.Thread(target=deliver, args=(path,), daemon=True).start()
+    worker = threading.Thread(target=deliver, args=(path,), daemon=True)
+    worker.start()
+    return worker
 
 
 def _still_waiting(rec,state):

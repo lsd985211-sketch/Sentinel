@@ -13,8 +13,8 @@
 安装构建依赖：
 
 ```powershell
-python -m venv %LOCALAPPDATA%\SentinelBuild\venv
-%LOCALAPPDATA%\SentinelBuild\venv\Scripts\python -m pip install -r build\requirements-build.txt
+python -m venv "$env:LOCALAPPDATA\SentinelBuild\venv"
+& "$env:LOCALAPPDATA\SentinelBuild\venv\Scripts\python.exe" -m pip install -r build\requirements-build.txt
 ```
 
 `build-engine.ps1` 默认从 `%LOCALAPPDATA%\SentinelBuild\venv` 找解释器，也可以用 `SENTINEL_BUILD_PYTHON` 指定。
@@ -55,14 +55,16 @@ python -m venv %LOCALAPPDATA%\SentinelBuild\venv
 $env:SENTINEL_HOME = "$env:TEMP\sentinel-test-home"
 $env:SENTINEL_PROGRAMDATA = "$env:TEMP\sentinel-test-programdata"
 $env:SENTINEL_DRY_RUN = "1"
-python -B -X utf8 -m pytest -p no:cacheprovider tests -q
+$env:SENTINEL_NO_RESPONDER = "1"
+& "$env:LOCALAPPDATA\SentinelBuild\venv\Scripts\python.exe" -B -X utf8 -m pytest -p no:cacheprovider tests -q
 ```
 
-控制台测试需要一个可用的桌面会话（Tk 窗口），在无桌面的会话里会失败。当前版本在 Python 3.12 下为 596 项通过、1 项跳过。
+控制台测试需要一个可用的桌面会话（Tk 窗口），在无桌面的会话里会失败。1.2.9 在 Python 3.12 下通过了 621 项测试和 54 个子测试。
 
 ## 目录
 
 - `sentinel_core.py`：判定与报警主循环。
+- `sentinel_resume.py` 用于核对唤醒前后的存储设备身份和登录采集器恢复时间。
 - `sentinel_console.py`：控制台界面。
 - `sentinel_ack.py`、`sentinel_mail.py`：邮件应答与收发。
 - `sentinel_system_guard.py`、`sentinel_watchdog.py`：登录前守护与看门狗。

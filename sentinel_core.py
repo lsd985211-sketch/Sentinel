@@ -32,6 +32,7 @@ import sentinel_shutdown as sd
 import sentinel_notify as notify  # noqa: E402
 import sentinel_capture as capture  # noqa: E402
 import sentinel_beep as beepmod  # noqa: E402
+import sentinel_resume as recovery
 import sentinel_device_inventory as device_inventory  # noqa: E402
 import sentinel_presentation as presentation  # noqa: E402
 import sentinel_blackout as blackoutmod
@@ -347,6 +348,7 @@ class SentinelCore:
             self._inventory_api = device_inventory.InventoryAPI()
         except Exception:
             self._inventory_api = None
+        self._resume = recovery.Resume()
         self._inventory_dirty = False     # 设备变化后由下一次对账重建缓存
         # 本机静默撤防单键：配置非法时退回默认 Delete，不能静默变成"没有本机出口"。
         raw_key = str(self.config.get("local_disarm_key") or "").strip()
@@ -404,7 +406,7 @@ class SentinelCore:
         self._last_lock_event_at = 0.0   # feed 里最近一次 4800（锁定）
         self._last_unlock_event_at = 0.0  # feed 里最近一次 4801/4624 交互式成功
         self._sec_seen = self._saved_ids()  # 与 _sec_last 同一秒内已处理的事件键（防重复/防漏）
-        self._seclog_disabled = False # 非提权读不到 Security 日志 → 记一次即停，不每轮空跑
+        self._seclog_disabled = False  # 同一轮采集异常只发一次提醒
         self._wpd_seen: set[str] | None = None  # 便携设备基线（None = 尚未建立，首轮不误报）
         self._wpd_next_poll = 0.0               # 便携设备对账节流（3 秒一次）
         self._device_names = None               # 设备清单分类缓存（接口路径 → 可读名称/类别）
@@ -652,7 +654,9 @@ class SentinelCore:
                 cls = "other"
             self.events.push("device",
                              action=("arrival" if wparam == DBT_DEVICEARRIVAL else "removal"),
-                             cls=cls, name=name)
+                             cls=cls, name=name, **(
+                                 {"sleep_bias": (recovery.clocks() or (-1,))[0]}
+                                 if cls == "volume" and wparam == DBT_DEVICEREMOVECOMPLETE else {}))
         except Exception as exc:
             self.events.push("device", action="unknown", cls="other",
                              name="", error="%s: %s" % (type(exc).__name__, exc))
@@ -1097,7 +1101,11 @@ class SentinelCore:
                                 reason=ctx.get("reason"))
 
         # 屏幕截图必须在锁屏之前：锁屏后只剩安全桌面。耗时 ~30-100ms。
-        if self.config.get("capture_on_alarm", False) and blackout_cleared:
+        if (self.config.get("capture_on_alarm", False) and self.state.get("locked")
+                and sd.session_status(self.state.get("windows_session")) == "locked"):
+            inc["mail_screen"] = "已锁屏，未截取桌面"
+            sc.record_event(self.session, "screen_capture_skipped", reason="locked")
+        elif self.config.get("capture_on_alarm", False) and blackout_cleared:
             try:
                 shot = capture.capture_screen(
                     self.session,
@@ -1162,9 +1170,7 @@ class SentinelCore:
                 started = time.monotonic()
                 def collect():
                     try:
-                        result = capture.collect_webcam(
-                            self.session, ctx, max_width=int(self.config.get("capture_max_width", 1600)),
-                            quality=int(self.config.get("capture_jpeg_quality", 75)))
+                        result = self._collect_photo(inc, ctx)
                         if result.get("ok") and not Path(result.get("path") or "").is_file():
                             result = {"ok": False, "reason": "copy_failed"}
                         photo.set_result(result)
@@ -1235,13 +1241,42 @@ class SentinelCore:
                 sc.record_event(self.session, "notify_error",
                                 error="%s: %s" % (type(exc).__name__, exc))
         worker = threading.Thread(target=_work, daemon=True)
-        self._notification_threads = [t for t in getattr(self, "_notification_threads", []) if t.is_alive()]
-        self._notification_threads.append(worker)
         worker.start()
+        self._track_notification(worker)
+
+    def _collect_photo(self, inc, ctx):
+        kwargs = dict(max_width=int(self.config.get("capture_max_width", 1600)),
+                      quality=int(self.config.get("capture_jpeg_quality", 75)))
+        result = capture.collect_webcam(self.session, ctx, **kwargs)
+        if result.get("reason") != "camera_stream_failed" or self._stop.wait(0.4):
+            return result
+        # Retry only a completed stream-start failure, never a missing/late
+        # result. Keep the original capture budget, camera lease and mail.
+        remaining = int(ctx.get("started_at", 0) + ctx.get("timeout", 0) - time.time())
+        disk = sc.load_state()
+        if (remaining < 3 or not disk.get("armed") or disk.get("session") != self.session
+                or not self.state.get("armed") or self._unlock_signal or self._closed(inc)
+                or self._pending_shutdown_at or self.max_arm_exceeded()
+                or self._camera_token != inc.get("token") or self._stop.is_set()):
+            return result
+        sc.record_event(self.session, "webcam_retry", reason="camera_stream_failed")
+        retry = capture.start_webcam(timeout=remaining,
+            width=int(self.config.get("capture_webcam_width", 1280) or 0),
+            height=int(self.config.get("capture_webcam_height", 720) or 0))
+        if not retry.get("ok"):
+            return result
+        return capture.collect_webcam(self.session, retry, **kwargs)
+
+    def _track_notification(self, worker):
+        with self._inc_lock:
+            self._notification_threads = [t for t in getattr(self, "_notification_threads", []) if t.is_alive()]
+            self._notification_threads.append(worker)
 
     def _notify_custom_async(self, subject, body, ticket=None, routes=None, **options):
         try:
-            delivery.enqueue(self.session, subject, body, ticket=ticket, routes=routes, **options)
+            worker = delivery.enqueue(self.session, subject, body, ticket=ticket, routes=routes, **options)
+            if worker is not None:
+                self._track_notification(worker)
         except Exception as exc:
             sc.record_event(self.session,"priority_queue_error",error=type(exc).__name__)
 
@@ -1820,8 +1855,8 @@ class SentinelCore:
             except Exception:
                 api = None
         if api is not None and self._inventory_dirty:
-            api.invalidate()
             self._inventory_dirty = False
+            api.invalidate()
         try:
             external_network = set(list_external_network_interfaces(api))
         except Exception as exc:
@@ -1835,6 +1870,10 @@ class SentinelCore:
             external_usb = getattr(self, '_usb_seen', set())
             sc.record_event(self.session, 'device_scan_error', error=type(exc).__name__)
         self._usb_seen = external_usb
+        try:
+            self._resume.live = recovery.storage(api)
+        except Exception:
+            self._resume.live = {}
         cur = set(list_portable_interfaces()) | external_network | external_usb
         if self._wpd_seen is None:
             self._wpd_seen = cur
@@ -1847,6 +1886,28 @@ class SentinelCore:
             self.events.push("device", action="removal", cls="portable", name=name,
                              source="wpd_poll")
         self._wpd_seen = cur
+
+    def _device_batch(self, batch):
+        # The poll may have run while the USB disk had no volume yet. Recheck
+        # once per arrival batch, outside the window callback. Never trust a
+        # cached preview or a user-supplied display name as a device identity.
+        if not any(e.get("kind") == "device" for e in batch):
+            return {}
+        mapping = self._resume.live
+        if any(e.get("kind") == "device" and e.get("action") == "arrival"
+               and (e.get("cls") == "volume" or recovery.usb_parent(
+                    str(e.get("name") or "").casefold())) for e in batch):
+            self._device_names = None
+            try:
+                api = device_inventory.InventoryAPI()
+                mapping = recovery.storage(api)
+                self._inventory_api = api
+            except Exception:
+                mapping = {}
+                self._inventory_dirty = True
+            self._resume.live = mapping.copy()
+        batch[:] = self._resume.wait_for_mapping(batch, mapping)
+        return self._resume.reconcile(batch, mapping)
 
     def brain_once(self) -> None:
         cfg = self.config
@@ -1875,8 +1936,14 @@ class SentinelCore:
             return
         # 1) 采集事件 → 判定
         # 便携设备（手机/相机）先对账，新接入会在本轮就进入判定。
+        if self._resume.sample():
+            self._inventory_dirty = True
+            self._wpd_next_poll = self._next_poll["seclog"] = 0
+            self._device_names = None
+            sc.record_event(self.session, "system_resumed")
         self._poll_portable_devices()
-        batch = self.events.drain()
+        batch = self._resume.pending + self.events.drain()
+        self._resume.pending = []
         lost = self.events.take_losses()
         if lost:
             sc.record_event(self.session, "queue_overflow", dropped=lost)
@@ -1939,9 +2006,14 @@ class SentinelCore:
             else:
                 self._restore_paused_async("local_key")
             return
+        identities = self._device_batch(batch)
         for ev in batch:
             sc.record_event(self.session, "event", **{k: v for k, v in ev.items() if k != "kind"},
                             event_kind=ev.get("kind"))
+            physical, restored = identities.get(id(ev), ("", ""))
+            if restored:
+                sc.record_event(self.session, "device_reconciled", reason=restored)
+                continue
             # 锁屏 = 已进入锁屏界面。这是关机计数（4625）的前置条件：
             # 手动 Win+L / 系统自动锁定不会走 do_lock，不在这里落状态的话，
             # _note_failed_logon 永远看不到 locked=true，关机兜底就永远不会触发。
@@ -1997,7 +2069,8 @@ class SentinelCore:
             sc.record_event(self.session, "rule_hit", rule_id=rule_id, severity=severity, summary=summary)
             key = rule_id
             if rule_id in ("R2","R3","R4"):
-                key += ":" + hashlib.sha256(str(ev.get("name") or ev.get("rid") or "").casefold().encode()).hexdigest()[:24]
+                identity = physical or str(ev.get("name") or ev.get("rid") or "").casefold()
+                key += ":" + hashlib.sha256(identity.encode()).hexdigest()[:24]
             if severity in ("S2", "S3") and not self._recently_alerted(key):
                 self.state["last_alert"] = {**(self.state.get("last_alert") or {}),
                                             key: sc.iso()}
@@ -2294,14 +2367,19 @@ class SentinelCore:
     def _consume_security_feed(self) -> bool | None:
         """读取 SYSTEM 采集器的只读 feed。
 
-        返回 True = 已读取；False = 采集器不可用（可回退直接读日志）；
-        None = 刚武装、采集器尚未写出新状态（预热中，不回退、不退避）。
+        True 表示已读取，False 表示采集异常，None 表示启动或唤醒后等待首轮更新。
         """
         status = sc.read_json(SECURITY_FEED_DIR / "collector-status.json", default={}) or {}
         if not isinstance(status, dict):
             return False
         ts = sc.parse_iso(status.get("ts", ""))
         if not ts or (sc.now() - ts).total_seconds() > 180:
+            # Only an old heartbeat may wait for the SYSTEM task. Explicit
+            # errors, missing data and normal (non-resume) outages still alert.
+            if (ts and (sc.now() - ts).total_seconds() <= self._resume.sleep_seconds + 180
+                    and not status.get("error") and not self._seclog_disabled
+                    and self._resume.awake < self._resume.feed_until):
+                return None
             # 撤防时采集器走快速退出，不更新 status；刚武装的前 60 秒内
             # 它最多 10 秒就会写出新状态，此时 fallback 只会得到“无事件”并被误判。
             armed_at = sc.parse_iso(self.state.get("armed_at", ""))
@@ -2324,7 +2402,7 @@ class SentinelCore:
         finally:
             rows.close()
         self.save_state()
-        return True
+        return not err
 
     def _accept_feed(self, rows):
         armed = sc.parse_iso(self.state.get("armed_at", ""))
@@ -2377,8 +2455,7 @@ class SentinelCore:
         """锁屏/登录界面下的盲区覆盖（D1）：读取 Security 日志的登录/解锁事件。
 
         低级钩子在安全桌面上收不到输入，故"有人在登录界面动手"只能靠安全事件。
-        读取 Security 日志需要提权：优先用 SYSTEM 采集器的只读 feed；没有采集器时
-        直接读日志（需提权），失败则退避 5 分钟再试，不再永久停轮询。
+        仅使用 SYSTEM 采集器的只读记录。异常期间持续轮询，恢复后重新允许提醒。
         """
         if not self.config.get("security_log_enabled", True):
             return
@@ -2389,9 +2466,14 @@ class SentinelCore:
         # 首选：SYSTEM 采集器的只读 feed（核心无需提权）
         feed = self._consume_security_feed()
         if feed is True:
+            self._resume.feed_until = 0
+            if self._seclog_disabled:
+                self._seclog_disabled = False
+                sc.record_event(self.session, "security_log_recovered")
             return
         if feed is None:
-            # 采集器预热中（刚武装 <60s）；下一轮 2s 后再看，不要回退 PowerShell。
+            # 等待期缩短检查间隔，恢复后使用原配置。
+            self._next_poll["seclog"] = min(self._next_poll["seclog"], nowt + 2)
             return
         # A partial text fallback without owner/session identity cannot authorize a shutdown.
         if not self._seclog_disabled:
@@ -2703,13 +2785,21 @@ class SentinelCore:
         self._uninstall()
         # A local unlock may happen while camera/SMTP work is still in flight.
         # Keep the worker alive to finish; the durable queue covers hard exits.
-        deadline = time.monotonic() + 55
-        for worker in getattr(self, "_notification_threads", []):
-            worker.join(max(0, deadline - time.monotonic()))
+        self._finish_notifications()
         self.state["core_pid"] = None
-        self.save_state()   # 带 session/core_pid 核对，旧核心不会覆盖新武装
+        self.save_state()
         sc.record_event(self.session, "core_stop", pid=os.getpid())
         return 0
+
+    def _finish_notifications(self):
+        deadline = time.monotonic() + 55
+        with self._inc_lock:
+            workers = list(getattr(self, "_notification_threads", []))
+        if getattr(self, "_resend_thread", None) is not None:
+            workers.append(self._resend_thread)
+        for worker in workers:
+            if worker.ident is not None:
+                worker.join(max(0, deadline - time.monotonic()))
 
 
 def main(argv: list[str] | None = None) -> int:
