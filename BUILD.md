@@ -35,7 +35,7 @@ python -m venv "$env:LOCALAPPDATA\SentinelBuild\venv"
 .\build\build-engine.ps1
 ```
 
-产物在 `build\dist\Sentinel`，同时写出 `build\build-receipt.json`（各 exe 的 SHA-256 和签名状态）。这一步会把 `README.md`、`LICENSE`、`notices`、`sentinel_config.json`、`version.json` 和三个 PowerShell 脚本复制到程序目录，缺少任何一个都会直接报错。
+产物在 `build\dist\Sentinel`，同时写出 `build\build-receipt.json`（各 exe 的 SHA-256 和签名状态）。这一步会把 `使用说明.md`（安装后名为 `README.md`）、`LICENSE`、`notices`、`sentinel_config.json`、`version.json` 和三个 PowerShell 脚本复制到程序目录，缺少任何一个都会直接报错。
 
 安装包：
 

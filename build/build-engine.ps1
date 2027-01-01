@@ -71,7 +71,7 @@ if (!(Test-Path -LiteralPath (Join-Path $camSrc 'SentinelCam.msix'))) {
   throw 'Build the camera helper first (see BUILD.md).'
 }
 Copy-Item -LiteralPath (Join-Path $proj 'LICENSE') -Destination (Join-Path $out 'LICENSE.txt')
-Copy-Item -LiteralPath (Join-Path $proj 'README.md') -Destination $out
+Copy-Item -LiteralPath (Join-Path $proj '使用说明.md') -Destination (Join-Path $out 'README.md')
 Copy-Item -LiteralPath (Join-Path $proj 'notices') -Destination $out -Recurse
 $camDst = Join-Path $out 'camera'
 New-Item -ItemType Directory -Force -Path $camDst | Out-Null
